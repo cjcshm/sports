@@ -56,20 +56,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         tvStatus = findViewById(R.id.tv_status)
         tvHistory = findViewById(R.id.tv_history)
 
-        // 顯示目前已儲存的今日步數
-        val prefs = getSharedPreferences("StepCounterPrefs", Context.MODE_PRIVATE)
-        val todayDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        if (prefs.getString("last_date", "") == todayDate) {
-            val savedSteps = prefs.getInt("today_steps", 0)
-            tvTodaySteps.text = String.format("%,d", savedSteps)
-        }
+        refreshCurrentDisplay()
 
-        // 短按歷史紀錄：呼叫系統分享匯出（CSV 格式）
-        tvHistory.setOnClickListener {
-            exportHistory()
-        }
-
-        // 長按歷史紀錄：跳出單筆刪除或全部清空選單
+        tvHistory.setOnClickListener { exportHistory() }
         tvHistory.setOnLongClickListener {
             showDeleteDialog()
             true
@@ -81,18 +70,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (stepSensor == null) {
             tvStatus.text = "此手機硬體不支援內建計步感測器"
         }
-
-        loadAndDisplayHistory()
     }
 
     override fun onResume() {
         super.onResume()
+        refreshCurrentDisplay()
         checkPermissionAndStart()
     }
 
     override fun onPause() {
         super.onPause()
         sensorManager.unregisterListener(this)
+    }
+
+    private fun refreshCurrentDisplay() {
+        val prefs = getSharedPreferences("StepCounterPrefs", Context.MODE_PRIVATE)
+        val todayDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+        if (prefs.getString("last_date", "") == todayDate) {
+            val savedSteps = prefs.getInt("today_steps", 0)
+            tvTodaySteps.text = String.format("%,d", savedSteps)
+        } else {
+            tvTodaySteps.text = "0"
+        }
+        loadAndDisplayHistory()
     }
 
     private fun checkPermissionAndStart() {
@@ -116,17 +116,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun startListeningSensor() {
         stepSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
-            tvStatus.text = "硬體感測器運作中（背景零耗電｜每日自動歸檔）"
+            sensorManager.unregisterListener(this)
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
+            tvStatus.text = "硬體感測器運作中（背景零耗電｜無縫自動歸檔）"
         }
     }
 
-    // 每天晚上 23:50 自動在背景結算當日步數
+    // 每天晚上 23:55 自動結算當日步數
     private fun scheduleDailyMidnightSync() {
         val currentTime = Calendar.getInstance()
         val dueTime = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 23)
-            set(Calendar.MINUTE, 50)
+            set(Calendar.MINUTE, 55)
             set(Calendar.SECOND, 0)
             if (before(currentTime)) {
                 add(Calendar.HOUR_OF_DAY, 24)
@@ -140,7 +141,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
             "DailyStepSyncWork",
-            ExistingPeriodicWorkPolicy.KEEP,
+            ExistingPeriodicWorkPolicy.UPDATE,
             dailyWorkRequest
         )
     }
@@ -175,7 +176,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         tvHistory.text = sb.toString().trim()
     }
 
-    // 短按：呼叫系統分享匯出 CSV 格式
     private fun exportHistory() {
         val historyPrefs = getSharedPreferences("StepHistoryPrefs", Context.MODE_PRIVATE)
         val allEntries = historyPrefs.all
@@ -199,7 +199,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         startActivity(Intent.createChooser(sendIntent, "匯出歷史紀錄至..."))
     }
 
-    // 長按：單筆刪除或全部清空選單
     private fun showDeleteDialog() {
         val historyPrefs = getSharedPreferences("StepHistoryPrefs", Context.MODE_PRIVATE)
         val allEntries = historyPrefs.all
@@ -243,7 +242,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 }
 
-// 步數計算與重開機校正核心
+// 修正版核心：無縫銜接跨日基準點，起床未開 App 走的步數全部完整保留
 object StepStorageHelper {
     fun processAndSaveSteps(context: Context, totalSinceBoot: Int): Int {
         val prefs = context.getSharedPreferences("StepCounterPrefs", Context.MODE_PRIVATE)
@@ -252,6 +251,7 @@ object StepStorageHelper {
         val savedDate = prefs.getString("last_date", "")
         var baselineSteps = prefs.getInt("baseline_steps", -1)
         var savedTodaySteps = prefs.getInt("today_steps", 0)
+        val lastRawSensorSteps = prefs.getInt("last_raw_sensor_steps", -1)
         val lastBootTime = prefs.getLong("last_boot_time", 0L)
 
         // 偵測手機是否曾經重新開機（容許 5 秒誤差）
@@ -259,41 +259,51 @@ object StepStorageHelper {
         val hasRebooted = Math.abs(currentBootTime - lastBootTime) > 5000L
 
         if (savedDate != todayDate) {
+            // 1. 跨日歸檔：將前一天的最終步數寫入歷史紀錄
             if (!savedDate.isNullOrEmpty()) {
                 val historyPrefs = context.getSharedPreferences("StepHistoryPrefs", Context.MODE_PRIVATE)
                 historyPrefs.edit().putInt(savedDate, savedTodaySteps).apply()
             }
-            baselineSteps = if (hasRebooted) 0 else totalSinceBoot
-            savedTodaySteps = totalSinceBoot - baselineSteps
-            if (savedTodaySteps < 0) {
-                baselineSteps = totalSinceBoot
-                savedTodaySteps = 0
+
+            // 2. 無縫銜接新的一天基準點：
+            // 若未重開機，直接沿用「昨天最後記錄到的硬體總步數」作為今日起點，
+            // 這樣今天起床後到打開 App 前走的每一步都會被完整保留，不會歸 0！
+            baselineSteps = when {
+                hasRebooted -> 0
+                lastRawSensorSteps in 0..totalSinceBoot -> lastRawSensorSteps
+                else -> totalSinceBoot
             }
+
+            savedTodaySteps = (totalSinceBoot - baselineSteps).coerceAtLeast(0)
 
             prefs.edit()
                 .putString("last_date", todayDate)
                 .putInt("baseline_steps", baselineSteps)
                 .putInt("today_steps", savedTodaySteps)
+                .putInt("last_raw_sensor_steps", totalSinceBoot)
                 .putLong("last_boot_time", currentBootTime)
                 .apply()
         } else if (hasRebooted || baselineSteps == -1 || totalSinceBoot < baselineSteps) {
+            // 同一天但手機曾重開機：保留關機前累積的 savedTodaySteps，重新校正基準點
             baselineSteps = totalSinceBoot - savedTodaySteps
             prefs.edit()
                 .putInt("baseline_steps", baselineSteps)
+                .putInt("last_raw_sensor_steps", totalSinceBoot)
                 .putLong("last_boot_time", currentBootTime)
                 .apply()
         }
 
-        val currentTodaySteps = totalSinceBoot - baselineSteps
-        if (currentTodaySteps >= 0) {
-            prefs.edit().putInt("today_steps", currentTodaySteps).apply()
-            return currentTodaySteps
-        }
-        return savedTodaySteps
+        val currentTodaySteps = (totalSinceBoot - baselineSteps).coerceAtLeast(0)
+        prefs.edit()
+            .putInt("today_steps", currentTodaySteps)
+            .putInt("last_raw_sensor_steps", totalSinceBoot)
+            .apply()
+
+        return currentTodaySteps
     }
 }
 
-// 每日定時背景結算任務
+// 每日睡前背景結算任務
 class DailyStepWorker(context: Context, workerParams: WorkerParameters) : Worker(context, workerParams) {
     override fun doWork(): Result {
         val sensorManager = applicationContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -313,8 +323,8 @@ class DailyStepWorker(context: Context, workerParams: WorkerParameters) : Worker
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
         }
 
-        sensorManager.registerListener(listener, stepSensor, SensorManager.SENSOR_DELAY_NORMAL)
-        latch.await(3, TimeUnit.SECONDS)
+        sensorManager.registerListener(listener, stepSensor, SensorManager.SENSOR_DELAY_FASTEST)
+        latch.await(5, TimeUnit.SECONDS)
         sensorManager.unregisterListener(listener)
 
         return Result.success()
